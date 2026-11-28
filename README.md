@@ -16,7 +16,7 @@ python3 -m http.server 8000
 
 Open <http://localhost:8000> and choose **Begin the journey**. The checked-in `game.bundle.js` includes Three.js 0.186.0, so the game engine works from `file://` without a package install or server. Web fonts load from Google Fonts when online and fall back to system fonts otherwise.
 
-When changing `game.js`, rebuild the checked-in browser bundle with `npm install` followed by `npm run build`.
+When changing `game.ts`, rebuild the checked-in browser bundle with `npm install` followed by `npm run build`.
 
 ## Controls
 
@@ -36,9 +36,13 @@ Find three lost lights, then return to the shrine on the old road. Nearby wander
 
 - `index.html` — game shell, HUD, intro, and ending screens
 - `style.css` — responsive interface and overlays
-- `game.js` — source for the 3D terrain, scenery, characters, camera, movement, combat, audio, and game state
+- `game.ts` — source for the 3D terrain, scenery, characters, camera, movement, combat, audio, and game state
 - `game.bundle.js` — standalone browser bundle for direct `file://` use
 
 ## Arcade metadata
 
 See [docs/arcade-metadata.md](docs/arcade-metadata.md) for the game-owned manifest and screenshot provenance.
+
+### TypeScript source
+
+Edit game.ts, then run npm ci and npm run build. The build first checks strict TypeScript and then regenerates the game.bundle.js module served by the existing HTML entry point.

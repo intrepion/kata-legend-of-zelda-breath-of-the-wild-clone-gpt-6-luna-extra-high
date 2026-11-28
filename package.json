@@ -3,12 +3,15 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "build": "esbuild game.js --bundle --format=iife --global-name=WildsGame --minify --outfile=game.bundle.js"
+    "build": "npm run check && esbuild game.ts --bundle --format=iife --global-name=WildsGame --minify --outfile=game.bundle.js",
+    "check": "tsc --noEmit"
   },
   "dependencies": {
     "three": "0.187.0"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "@types/three": "0.187.0",
+    "typescript": "5.9.3"
   }
 }
