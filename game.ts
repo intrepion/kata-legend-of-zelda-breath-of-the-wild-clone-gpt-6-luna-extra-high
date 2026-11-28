@@ -1,12 +1,26 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
+type Relic = { x:number;z:number;title:string;found:boolean };
+type LocalPoint = { x:number;z:number };
+type Transform = { x:number;y:number;z:number;rx?:number;ry?:number;rz?:number;sx?:number;sy?:number;sz?:number;color?:THREE.ColorRepresentation };
+type Decoration = LocalPoint & {scale:number;hue:number;rot:number};
+type Rig = {
+  legs:THREE.Group[];arms:THREE.Group[];
+  sword:THREE.Group|null;cape:THREE.Mesh|null;torso:THREE.Mesh|null;
+};
+type RelicScene = {group:THREE.Group;crystal:THREE.Mesh;halo:THREE.Mesh;core:THREE.Mesh;relic:Relic;label:THREE.Sprite};
+type Particle = {points:THREE.Points<THREE.BufferGeometry,THREE.PointsMaterial>;velocities:THREE.Vector3[];life:number;maxLife:number};
+type Interaction = {type:'relic';relic:Relic} | {type:'shrine'};
+type AudioState = { context:AudioContext; master:GainNode };
+type TouchControl = 'up'|'down'|'left'|'right'|'run';
+
 (() => {
   'use strict';
 
-  const $ = (selector) => document.querySelector(selector);
-  const canvas = $('#world');
-  const mapCanvas = $('#minimap');
+  const $ = <T extends HTMLElement = HTMLElement>(selector:string) => document.querySelector<T>(selector)!;
+  const canvas = $<HTMLCanvasElement>('#world');
+  const mapCanvas = $<HTMLCanvasElement>('#minimap');
   const mapCtx = mapCanvas.getContext('2d');
   const ui = {
     hud: $('#hud'), quest: $('#quest-card'), map: $('#map-card'), bottom: $('#bottom-hud'),
@@ -20,7 +34,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   const WATER_LEVEL = 0.18;
   const start = new THREE.Vector3(-112, 0, 67);
   const shrinePoint = { x: 0, z: 0 };
-  const relics = [
+  const relics:Relic[] = [
     { x: -70, z: 42, title: 'The Meadow Light', found: false },
     { x: 91, z: -11, title: 'The Windward Light', found: false },
     { x: 78, z: 103, title: 'The Last Light', found: false },
@@ -34,26 +48,26 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     [-116, 73], [-99, 58], [-83, 49], [-65, 41], [-42, 34], [-23, 22], [-14, 8],
     [0, 0], [21, -5], [43, -9], [64, 3], [76, 24], [80, 47], [78, 75], [78, 105],
   ].map(([x, z]) => new THREE.Vector3(x, 0, z));
-  const obstructions = [];
-  const enemies = [];
-  const particles = [];
-  const held = new Set();
-  const touchHeld = new Set();
+  const obstructions:(LocalPoint & {radius:number})[] = [];
+  const enemies:ReturnType<typeof createEnemyModel>[] = [];
+  const particles:Particle[] = [];
+  const held = new Set<string>();
+  const touchHeld = new Set<TouchControl>();
 
-  let scene;
-  let camera;
-  let renderer;
-  let orbit;
-  let player;
-  let playerRig;
-  let shrineGlow;
-  let shrineRing;
-  let relicMeshes = [];
-  let relicLights = [];
-  let slashArc;
-  let skyLight;
-  let sunLight;
-  let sunDisc;
+  let scene:THREE.Scene;
+  let camera:THREE.PerspectiveCamera;
+  let renderer:THREE.WebGLRenderer;
+  let orbit:OrbitControls;
+  let player:THREE.Group;
+  let playerRig:Rig;
+  let shrineGlow:THREE.PointLight;
+  let shrineRing:THREE.Mesh<THREE.TorusGeometry,THREE.MeshStandardMaterial>;
+  let relicMeshes:RelicScene[] = [];
+  let relicLights:THREE.PointLight[] = [];
+  let slashArc:THREE.Line<THREE.BufferGeometry,THREE.LineBasicMaterial>|null|undefined;
+  let skyLight:THREE.HemisphereLight;
+  let sunLight:THREE.DirectionalLight;
+  let sunDisc:THREE.Mesh<THREE.SphereGeometry,THREE.MeshBasicMaterial>;
   let running = false;
   let paused = false;
   let finished = false;
@@ -64,15 +78,15 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   let health = 5;
   let playerInvulnerable = 0;
   let strikeCooldown = 0;
-  let interaction = null;
+  let interaction:Interaction|null = null;
   let toastTimer = 0;
   let flashTimer = 0;
   let lastFrame = performance.now();
-  let audio = null;
-  let mouseDown = null;
+  let audio:AudioState|null = null;
+  let mouseDown:{x:number;y:number;button:number;type:string}|null = null;
   let screenShake = 0;
 
-  const mat = (color, roughness = 1, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness, ...extra });
+  const mat = (color:THREE.ColorRepresentation, roughness = 1, extra:THREE.MeshStandardMaterialParameters = {}) => new THREE.MeshStandardMaterial({ color, roughness, ...extra });
   const mats = {
     grass: [mat('#75975b'), mat('#7f9d62'), mat('#709057'), mat('#87a56a')],
     path: mat('#b9a77b'), pathEdge: mat('#918260'), stone: mat('#888875'), stoneDark: mat('#626c5c'),
@@ -84,17 +98,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     enemy: mat('#884638'), enemyLight: mat('#b06443'), enemyEye: mat('#f4d883', .3, { emissive: '#e4a746', emissiveIntensity: .55 }),
   };
 
-  function seeded(x, z, salt = 0) {
+  function seeded(x:number, z:number, salt = 0) {
     const n = Math.sin(x * 127.1 + z * 311.7 + salt * 74.7) * 43758.5453123;
     return n - Math.floor(n);
   }
 
-  function smoothstep(a, b, value) {
+  function smoothstep(a:number, b:number, value:number) {
     const t = THREE.MathUtils.clamp((value - a) / (b - a), 0, 1);
     return t * t * (3 - 2 * t);
   }
 
-  function terrainHeight(x, z) {
+  function terrainHeight(x:number, z:number) {
     const edge = Math.max(Math.abs(x), Math.abs(z));
     let height = Math.sin(x * .033) * Math.cos(z * .028) * 1.4
       + Math.sin((x + z) * .057) * .48
@@ -113,7 +127,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     return height;
   }
 
-  function isNearRoad(x, z, margin = 6) {
+  function isNearRoad(x:number, z:number, margin = 6) {
     for (let i = 0; i < road.length - 1; i++) {
       const a = road[i]; const b = road[i + 1];
       const abx = b.x - a.x; const abz = b.z - a.z;
@@ -123,7 +137,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     return false;
   }
 
-  function inWater(x, z, padding = 0) {
+  function inWater(x:number, z:number, padding = 0) {
     return lakes.some((lake) => ((x - lake.x) / (lake.rx + padding)) ** 2 + ((z - lake.z) / (lake.rz + padding)) ** 2 < 1);
   }
 
@@ -281,7 +295,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     }
   }
 
-  function addInstances(geometry, material, items, transformFor, { shadows = false, colors: tint = false } = {}) {
+  function addInstances<T>(geometry:THREE.BufferGeometry, material:THREE.Material, items:T[], transformFor:(item:T,index:number)=>Transform, { shadows = false, colors: tint = false } = {}) {
     if (!items.length) return null;
     const mesh = new THREE.InstancedMesh(geometry, material, items.length);
     mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
@@ -300,7 +314,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   }
 
   function buildDecorations() {
-    const trees = []; const rocks = []; const bushes = []; const flowers = []; const grasses = [];
+    const trees:Decoration[] = []; const rocks:Decoration[] = []; const bushes:Decoration[] = []; const flowers:Decoration[] = []; const grasses:(LocalPoint & {angle:number;scale:number})[] = [];
     for (let i = 0; i < 2100; i++) {
       const x = -WORLD_HALF + 7 + seeded(i, 3, 1) * (WORLD_HALF * 2 - 14);
       const z = -WORLD_HALF + 7 + seeded(i, 9, 2) * (WORLD_HALF * 2 - 14);
@@ -346,7 +360,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     addInstances(grassGeometry, new THREE.MeshStandardMaterial({ color: '#64884f', side: THREE.DoubleSide, roughness: 1 }), grasses, (blade) => ({ x: blade.x, y: terrainHeight(blade.x, blade.z), z: blade.z, sx: blade.scale, sy: blade.scale, sz: blade.scale, ry: blade.angle }));
   }
 
-  function stoneBlock(x, z, width, height, depth, material = mats.stone, rotation = 0) {
+  function stoneBlock(x:number, z:number, width:number, height:number, depth:number, material = mats.stone, rotation = 0) {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), material);
     mesh.position.set(x, terrainHeight(x, z) + height / 2, z);
     mesh.rotation.y = rotation; mesh.castShadow = true; mesh.receiveShadow = true; scene.add(mesh);
@@ -378,7 +392,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     const group = new THREE.Group();
     group.position.set(shrinePoint.x, terrainHeight(shrinePoint.x, shrinePoint.z), shrinePoint.z);
     scene.add(group);
-    const add = (geometry, material, x, y, z, scale = [1,1,1], rotY = 0) => {
+    const add = <G extends THREE.BufferGeometry,M extends THREE.Material>(geometry:G, material:M, x:number, y:number, z:number, scale:[number,number,number] = [1,1,1], rotY = 0) => {
       const mesh = new THREE.Mesh(geometry, material); mesh.position.set(x,y,z); mesh.scale.set(...scale); mesh.rotation.y = rotY;
       mesh.castShadow = true; mesh.receiveShadow = true; group.add(mesh); return mesh;
     };
@@ -425,9 +439,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     });
   }
 
-  function makeSpriteLabel(text) {
+  function makeSpriteLabel(text:string) {
     const labelCanvas = document.createElement('canvas'); labelCanvas.width = 512; labelCanvas.height = 96;
-    const c = labelCanvas.getContext('2d');
+    const c = labelCanvas.getContext('2d')!;
     c.fillStyle = 'rgba(22, 38, 33, .68)'; c.beginPath(); c.roundRect(9, 12, 494, 72, 10); c.fill();
     c.strokeStyle = 'rgba(231, 210, 143, .55)'; c.lineWidth = 2; c.stroke();
     c.fillStyle = '#f0dc9b'; c.font = '500 29px monospace'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(text, 256, 49);
@@ -436,7 +450,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     return sprite;
   }
 
-  function makeMesh(geometry, material, parent, x, y, z, cast = true) {
+  function makeMesh<G extends THREE.BufferGeometry,M extends THREE.Material>(geometry:G, material:M, parent:THREE.Object3D, x:number, y:number, z:number, cast = true) {
     const mesh = new THREE.Mesh(geometry, material); mesh.position.set(x, y, z); mesh.castShadow = cast; mesh.receiveShadow = true; parent.add(mesh); return mesh;
   }
 
@@ -481,7 +495,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     playerRig.sword = sword;
   }
 
-  function createEnemyModel(position, index) {
+  function createEnemyModel(position:LocalPoint, index:number) {
     const group = new THREE.Group();
     group.position.set(position.x, terrainHeight(position.x, position.z), position.z);
     group.name = 'wild guardian'; scene.add(group);
@@ -531,7 +545,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     drawMinimap();
   }
 
-  function worldToMap(x, z) {
+  function worldToMap(x:number, z:number):[number,number] {
     return [(x + WORLD_HALF) / (WORLD_HALF * 2) * mapCanvas.width, (z + WORLD_HALF) / (WORLD_HALF * 2) * mapCanvas.height];
   }
 
@@ -562,7 +576,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
   function unlockAudio() {
     if (audio) { if (audio.context.state === 'suspended') audio.context.resume(); return; }
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    const AudioContext = window.AudioContext || (window as Window & {webkitAudioContext?:typeof globalThis.AudioContext}).webkitAudioContext;
     if (!AudioContext) return;
     const context = new AudioContext();
     const master = context.createGain(); master.gain.value = .07; master.connect(context.destination);
@@ -573,7 +587,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     low.start(); high.start(); audio = { context, master };
   }
 
-  function chime(frequency = 660, duration = .24, kind = 'sine', volume = .1) {
+  function chime(frequency = 660, duration = .24, kind:OscillatorType = 'sine', volume = .1) {
     if (!audio) return;
     const { context, master } = audio;
     const oscillator = context.createOscillator(); const gain = context.createGain();
@@ -582,7 +596,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     oscillator.connect(gain).connect(master); oscillator.start(); oscillator.stop(context.currentTime + duration);
   }
 
-  function showToast(message, duration = 2300) {
+  function showToast(message:string, duration = 2300) {
     ui.toast.textContent = message; ui.toast.classList.add('show'); ui.announcer.textContent = message;
     toastTimer = duration;
   }
@@ -610,7 +624,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     updateQuestUi(); chime(440, .35, 'triangle', .08);
   }
 
-  function setPaused(value) {
+  function setPaused(value:boolean) {
     if (!running || finished) return;
     paused = value; ui.pause.hidden = !paused; lastFrame = performance.now();
     if (audio) audio.master.gain.setTargetAtTime(paused ? .018 : .07, audio.context.currentTime, .1);
@@ -629,7 +643,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     }
   }
 
-  function moveBlocked(x, z, radius = .56) {
+  function moveBlocked(x:number, z:number, radius = .56) {
     if (Math.max(Math.abs(x), Math.abs(z)) > 149 || inWater(x, z, radius * .8)) return true;
     for (const obstacle of obstructions) {
       if (Math.abs(x - obstacle.x) > 2.2 || Math.abs(z - obstacle.z) > 2.2) continue;
@@ -638,7 +652,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     return false;
   }
 
-  function moveOnGround(object, dx, dz, radius) {
+  function moveOnGround(object:THREE.Object3D, dx:number, dz:number, radius:number) {
     const x = object.position.x; const z = object.position.z;
     if (!moveBlocked(x + dx, z, radius)) object.position.x += dx;
     if (!moveBlocked(object.position.x, z + dz, radius)) object.position.z += dz;
@@ -651,7 +665,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     return new THREE.Vector2(x, y).clampLength(0, 1);
   }
 
-  function updatePlayer(dt) {
+  function updatePlayer(dt:number) {
     const input = getMoveInput();
     const moving = input.lengthSq() > .001;
     const runningFast = (held.has('shift') || touchHeld.has('run')) && stamina > .5 && moving;
@@ -672,7 +686,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
       playerRig.legs.forEach((leg, index) => { leg.rotation.x = Math.sin(gait + index * Math.PI) * (runningFast ? .68 : .42); });
       playerRig.arms[0].rotation.x = Math.sin(gait + Math.PI) * .22;
       if (strikeCooldown < .35) playerRig.arms[1].rotation.x = Math.sin(gait) * .18;
-      playerRig.cape.rotation.x = Math.PI + Math.sin(gait * .5) * .07;
+      playerRig.cape!.rotation.x = Math.PI + Math.sin(gait * .5) * .07;
     } else {
       playerRig.legs.forEach((leg) => { leg.rotation.x = THREE.MathUtils.damp(leg.rotation.x, 0, 10, dt); });
       playerRig.arms.forEach((arm) => { arm.rotation.x = THREE.MathUtils.damp(arm.rotation.x, 0, 8, dt); });
@@ -682,28 +696,28 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     if (strikeCooldown > .38) {
       const swing = (strikeCooldown - .38) / .28;
       playerRig.arms[1].rotation.x = -Math.sin(swing * Math.PI) * 1.7;
-      playerRig.sword.rotation.z = -.1 - Math.sin(swing * Math.PI) * 1.15;
+      playerRig.sword!.rotation.z = -.1 - Math.sin(swing * Math.PI) * 1.15;
     } else {
-      playerRig.sword.rotation.z = THREE.MathUtils.damp(playerRig.sword.rotation.z, -.1, 9, dt);
+      playerRig.sword!.rotation.z = THREE.MathUtils.damp(playerRig.sword!.rotation.z, -.1, 9, dt);
     }
     strikeCooldown = Math.max(0, strikeCooldown - dt);
     playerInvulnerable = Math.max(0, playerInvulnerable - dt);
     player.visible = !(playerInvulnerable > 0 && Math.floor(gameSeconds * 15) % 2 === 0);
   }
 
-  function dampAngle(current, target, lambda, dt) {
+  function dampAngle(current:number, target:number, lambda:number, dt:number) {
     const delta = THREE.MathUtils.euclideanModulo(target - current + Math.PI, Math.PI * 2) - Math.PI;
     return current + delta * (1 - Math.exp(-lambda * dt));
   }
 
-  function updateCamera(dt) {
+  function updateCamera(dt:number) {
     const desired = new THREE.Vector3(player.position.x, player.position.y + 1.34, player.position.z);
     orbit.target.lerp(desired, 1 - Math.exp(-6 * dt));
     screenShake = Math.max(0, screenShake - dt * 4);
     orbit.update();
   }
 
-  function updateEnemies(dt) {
+  function updateEnemies(dt:number) {
     const playerPoint = player.position;
     for (let i = enemies.length - 1; i >= 0; i--) {
       const enemy = enemies[i];
@@ -769,7 +783,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     createSlashArc(facing);
   }
 
-  function createSlashArc(facing) {
+  function createSlashArc(facing:THREE.Vector3) {
     if (slashArc) { scene.remove(slashArc); slashArc.geometry.dispose(); slashArc.material.dispose(); }
     const curve = new THREE.EllipseCurve(0, 0, 1.8, 1.15, -.82, .82, false, 0);
     const points = curve.getPoints(22).map((p) => new THREE.Vector3(p.x, 0, p.y));
@@ -780,7 +794,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     slashArc.rotation.y = player.rotation.y; slashArc.userData.life = .2; scene.add(slashArc);
   }
 
-  function createBurst(x, y, z, color, count) {
+  function createBurst(x:number, y:number, z:number, color:THREE.ColorRepresentation, count:number) {
     const geometry = new THREE.BufferGeometry();
     const positions = new Float32Array(count * 3); const velocities = [];
     for (let i = 0; i < count; i++) {
@@ -794,7 +808,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     particles.push({ points, velocities, life: .8, maxLife: .8 });
   }
 
-  function updateParticles(dt) {
+  function updateParticles(dt:number) {
     for (let i = particles.length - 1; i >= 0; i--) {
       const particle = particles[i]; particle.life -= dt;
       const positions = particle.points.geometry.attributes.position.array;
@@ -845,7 +859,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     flashScreen(); setTimeout(() => { ui.ending.hidden = false; }, 1050);
   }
 
-  function updateRelics(dt) {
+  function updateRelics(dt:number) {
     relicMeshes.forEach((item, index) => {
       if (!item.group.visible) return;
       item.crystal.rotation.y += .7 * dt;
@@ -859,7 +873,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     shrineGlow.intensity = relics.every((relic) => relic.found) ? 1.8 + Math.sin(gameSeconds * 2.2) * .3 : .3;
   }
 
-  function updateTime(dt) {
+  function updateTime(dt:number) {
     worldMinutes = (worldMinutes + dt * .75) % 1440;
     const hour = Math.floor(worldMinutes / 60); const minute = Math.floor(worldMinutes % 60);
     $('#time-label').textContent = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
@@ -869,11 +883,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     const warmth = new THREE.Color('#f8c882').lerp(new THREE.Color('#fff5da'), daylight);
     sunLight.color.copy(warmth);
     const darkness = THREE.MathUtils.clamp(1 - daylight, 0, .65);
-    scene.fog.color.setRGB(.75 - darkness * .28, .84 - darkness * .31, .84 - darkness * .21);
-    scene.background.copy(scene.fog.color);
+    scene.fog!.color.setRGB(.75 - darkness * .28, .84 - darkness * .31, .84 - darkness * .21);
+    (scene.background as THREE.Color).copy(scene.fog!.color);
   }
 
-  function updateHud(dt) {
+  function updateHud(dt:number) {
     stamina = THREE.MathUtils.clamp(stamina, 0, 100);
     ui.stamina.style.width = `${stamina}%`;
     [...ui.hearts.children].forEach((heart, index) => heart.classList.toggle('empty', index >= health));
@@ -894,7 +908,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
   function flashScreen() { flashTimer = .24; }
 
-  function animate(now) {
+  function animate(now:number) {
     requestAnimationFrame(animate);
     const dt = Math.min(.035, Math.max(0, (now - lastFrame) / 1000)); lastFrame = now;
     if (running && !paused && !finished) {
@@ -909,7 +923,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     renderer.render(scene, camera);
   }
 
-  function keydown(event) {
+  function keydown(event:KeyboardEvent) {
     const key = event.key.toLowerCase();
     if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(key)) event.preventDefault();
     if (key === 'escape') { setPaused(!paused); return; }
@@ -919,21 +933,21 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     if ((key === 'e' || key === 'enter') && !event.repeat) interact();
   }
 
-  function keyup(event) { held.delete(event.key.toLowerCase()); }
+  function keyup(event:KeyboardEvent) { held.delete(event.key.toLowerCase()); }
 
   function bindTouchControls() {
-    document.querySelectorAll('[data-move]').forEach((button) => {
-      const direction = button.dataset.move;
-      const startTouch = (event) => { event.preventDefault(); touchHeld.add(direction); button.setPointerCapture?.(event.pointerId); };
-      const stopTouch = (event) => { event.preventDefault(); touchHeld.delete(direction); };
+    document.querySelectorAll<HTMLButtonElement>('[data-move]').forEach((button) => {
+      const direction = button.dataset.move as TouchControl;
+      const startTouch = (event:PointerEvent) => { event.preventDefault(); touchHeld.add(direction); button.setPointerCapture?.(event.pointerId); };
+      const stopTouch = (event:PointerEvent) => { event.preventDefault(); touchHeld.delete(direction); };
       button.addEventListener('pointerdown', startTouch); button.addEventListener('pointerup', stopTouch);
       button.addEventListener('pointercancel', stopTouch); button.addEventListener('lostpointercapture', stopTouch);
     });
     $('#mobile-attack').addEventListener('pointerdown', (event) => { event.preventDefault(); strike(); });
     $('#mobile-use').addEventListener('pointerdown', (event) => { event.preventDefault(); interact(); });
     const runButton = $('#mobile-run');
-    const runStart = (event) => { event.preventDefault(); touchHeld.add('run'); runButton.setPointerCapture?.(event.pointerId); };
-    const runStop = (event) => { event.preventDefault(); touchHeld.delete('run'); };
+    const runStart = (event:PointerEvent) => { event.preventDefault(); touchHeld.add('run'); runButton.setPointerCapture?.(event.pointerId); };
+    const runStop = (event:PointerEvent) => { event.preventDefault(); touchHeld.delete('run'); };
     runButton.addEventListener('pointerdown', runStart); runButton.addEventListener('pointerup', runStop);
     runButton.addEventListener('pointercancel', runStop); runButton.addEventListener('lostpointercapture', runStop);
 
@@ -967,7 +981,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     console.error('Unable to initialize the 3D world:', error);
     const copy = $('.intro-copy');
     copy.textContent = 'This 3D adventure needs a browser with WebGL enabled. Try a current desktop browser or enable hardware acceleration.';
-    $('#start-button').disabled = true;
+    $<HTMLButtonElement>('#start-button').disabled = true;
     $('#start-button').style.opacity = '.45';
   }
 })();
