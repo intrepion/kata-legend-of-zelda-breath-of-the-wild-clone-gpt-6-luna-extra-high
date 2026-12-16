@@ -22,7 +22,29 @@ const makeBundle=()=>{
       const e=enemies[0]; e.x=player.position.x; e.z=player.position.z-1.5;
       e.hp=1; player.rotation.y=0; strikeCooldown=0; playerInvulnerable=1;
     },
-    armRecover() { health=1; playerInvulnerable=0; enemies[0].attackTimer=0; }
+    armRecover() { health=1; playerInvulnerable=0; enemies[0].attackTimer=0; },
+    checkCollision() {
+      const edge = new THREE.Object3D();
+      edge.position.set(149, 0, 0);
+      moveOnGround(edge, 1, 0, .58);
+      const southEdge = new THREE.Object3D();
+      southEdge.position.set(0, 0, 149);
+      moveOnGround(southEdge, 0, 1, .58);
+      const {x,z} = obstructions[0];
+      return {
+        east: edge.position.x, south: southEdge.position.z,
+        obstacleBlocks: moveBlocked(x, z), roadIncludesEndpoint: isNearRoad(road[0].x, road[0].z),
+        lakeIsWater: inWater(lakes[0].x, lakes[0].z),
+        seedMatchesZero: seeded(x,z) === seeded(x,z,0)
+      };
+    },
+    audioState() { return audio?.context.state ?? null; },
+    suspendAudio() { return audio?.context.suspend(); },
+    hasRendered() { return renderer.info.render.frame > 0; },
+    limitRendering() {
+      // Initial render stays real; input scenarios should not depend on software GPU speed.
+      renderer.render = () => {};
+    }
   }});
 `;
   const injection=contents.lastIndexOf('setupRenderer();');
@@ -45,16 +67,27 @@ async function run(){
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve)); let browser;
  try{
   const url='http://127.0.0.1:'+server.address().port;
-  browser=await chromium.launch({args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  browser=await chromium.launch({chromiumSandbox:true,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
   const page=await browser.newPage({viewport:{width:1000,height:700}});
   const errors=[]; page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.fulfill({status:204}));
   await page.goto(url);
+  await page.waitForFunction(()=>wildsFixture.hasRendered());
+  await page.evaluate(()=>wildsFixture.limitRendering());
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#pause-overlay').isVisible(),false);
   await page.locator('#start-button').click();
   await page.locator('#hud').waitFor({state:'visible'});
   assert.match(await page.locator('#relic-count').innerText(),/0 \/ 3/);
+  assert.deepEqual(await page.evaluate(()=>wildsFixture.checkCollision()),{east:149,south:149,obstacleBlocks:true,roadIncludesEndpoint:true,lakeIsWater:true,seedMatchesZero:true});
+  await page.waitForFunction(()=>wildsFixture.audioState()==='running');
+  await page.evaluate(()=>wildsFixture.suspendAudio());
+  assert.equal(await page.evaluate(()=>wildsFixture.audioState()),'suspended');
+  // Re-enter the start handler; an existing, suspended context should resume.
+  await page.locator('#start-button').dispatchEvent('click');
+  await page.waitForFunction(()=>wildsFixture.audioState()==='running');
+  await page.locator('#start-button').dispatchEvent('click');
+  assert.equal(await page.evaluate(()=>wildsFixture.audioState()),'running');
   await page.keyboard.press('Escape');
   await page.locator('#pause-overlay').waitFor({state:'visible'});
   await page.locator('#resume-button').click();
@@ -80,7 +113,20 @@ async function run(){
     try { await page.waitForFunction(t=>wildsFixture.state().frames>t,frame); }
     finally {await page.keyboard.up(key);}
   }
-  await page.keyboard.press('Space'); await page.keyboard.press('e');
+  await page.keyboard.down('w');
+  await page.keyboard.press('Space');
+  const swinging=await state();
+  assert.ok(swinging.strikeCooldown>.38);
+  await page.waitForFunction(t=>wildsFixture.state().frames>t,swinging.frames);
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  const blurred=await state();
+  try {
+    await page.waitForFunction(t=>wildsFixture.state().frames>t+0.1,blurred.frames);
+    const afterBlur=await state();
+    assert.equal(afterBlur.x,blurred.x);
+    assert.equal(afterBlur.z,blurred.z);
+  } finally { await page.keyboard.up('w'); }
+  await page.keyboard.press('e');
   await page.mouse.click(400,400,{button:'right'});
   await page.mouse.move(400,400); await page.mouse.down();
   await page.mouse.move(415,422); await page.mouse.up();
@@ -120,8 +166,92 @@ async function run(){
   await page.setViewportSize({width:700,height:650});
   await page.locator('#map-card').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('#world').width===innerWidth);
+  await page.locator('#mobile-controls').waitFor({state:'visible'});
+  const dispatchTouch=async (selector,type)=>page.locator(selector).dispatchEvent(type,{
+    pointerId:42,pointerType:'touch',bubbles:true,cancelable:true
+  });
+  // An untrusted pointer ID cannot be captured by Chromium. Provide the capture
+  // method only in this fixture, so the handlers can exercise their normal path.
+  await page.evaluate(()=> {
+    document.querySelectorAll('[data-move], #mobile-run').forEach(button=>{
+      button.setPointerCapture=()=>{};
+    });
+  });
+  const moveButton='[data-move="up"]', runButton='#mobile-run';
+  await page.evaluate(()=>wildsFixture.place('relic',0));
+  const touchStart=await state();
+  await dispatchTouch(runButton,'pointerdown');
+  await dispatchTouch(moveButton,'pointerdown');
+  await page.waitForFunction(({x,z,stamina})=>{
+    const next=wildsFixture.state();
+    return Math.hypot(next.x-x,next.z-z)>0.2 && next.stamina<stamina;
+  },touchStart);
+  await dispatchTouch(moveButton,'pointercancel');
+  await dispatchTouch(runButton,'lostpointercapture');
+  const stopped=await state();
+  await page.waitForFunction(t=>wildsFixture.state().frames>t+0.1,stopped.frames);
+  const afterStop=await state();
+  assert.equal(afterStop.x,stopped.x);
+  assert.equal(afterStop.z,stopped.z);
+  await page.evaluate(()=>wildsFixture.prepareStrike());
+  const touchEnemies=(await state()).enemyCount;
+  await dispatchTouch('#mobile-attack','pointerdown');
+  await page.waitForFunction(n=>wildsFixture.state().enemyCount===n-1,touchEnemies);
+  const title=await place('relic',0);
+  await page.waitForFunction(title=>document.querySelector('#interaction-copy').textContent==='Gather '+title,title);
+  await page.locator('#mobile-use').evaluate(button=>{
+    // Two events before the next frame exercise the duplicate pickup guard.
+    button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+    button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  });
+  assert.equal(await page.locator('#relic-count').innerText(),'1 / 3');
+  await page.waitForFunction(()=>!document.querySelector('#toast').classList.contains('show'));
   assert.deepEqual(errors,[]);
   const report=createCoverageMap({});report.addFileCoverage(zero);report.merge(await page.evaluate(()=>globalThis.__coverage__));
+  await page.close();
+  const noAudio=await browser.newPage({viewport:{width:700,height:650}});
+  noAudio.on('pageerror',e=>errors.push(e.message));
+  await noAudio.route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.fulfill({status:204}));
+  await noAudio.addInitScript(()=>{
+    Object.defineProperty(window,'AudioContext',{value:undefined});
+    Object.defineProperty(window,'webkitAudioContext',{value:undefined});
+    Object.defineProperty(window,'devicePixelRatio',{value:undefined});
+    const getContext=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,...args){
+      return this.id==='minimap'&&type==='2d'?null:getContext.call(this,type,...args);
+    };
+  });
+  await noAudio.goto(url);
+  await noAudio.waitForFunction(()=>wildsFixture.hasRendered());
+  await noAudio.evaluate(()=>wildsFixture.limitRendering());
+  assert.equal(await noAudio.locator('#map-card').isHidden(),true);
+  await noAudio.locator('#start-button').click();
+  await noAudio.locator('#hud').waitFor({state:'visible'});
+  await noAudio.keyboard.press('Escape');
+  await noAudio.locator('#pause-overlay').waitFor({state:'visible'});
+  await noAudio.locator('#resume-button').click();
+  await noAudio.keyboard.press('Space');
+  await noAudio.waitForFunction(()=>wildsFixture.state().strikeCooldown>0);
+  assert.equal(await noAudio.evaluate(()=>wildsFixture.audioState()),null);
+  await noAudio.setViewportSize({width:690,height:630});
+  await noAudio.waitForFunction(()=>document.querySelector('#world').width===690);
+  assert.deepEqual(errors,[]);
+  report.merge(await noAudio.evaluate(()=>globalThis.__coverage__));
+  await noAudio.close();
+  const noGl=await browser.newPage();
+  noGl.on('pageerror',e=>errors.push(e.message));
+  await noGl.route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.fulfill({status:204}));
+  await noGl.addInitScript(()=>{
+    const getContext=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,...args){
+      return /webgl/i.test(type)?null:getContext.call(this,type,...args);
+    };
+  });
+  await noGl.goto(url);
+  await noGl.waitForFunction(()=>document.querySelector('#start-button').disabled);
+  assert.match(await noGl.locator('.intro-copy').innerText(),/needs a browser with WebGL enabled/);
+  assert.deepEqual(errors,[]);
+  report.merge(await noGl.evaluate(()=>globalThis.__coverage__));
   assert.deepEqual(report.files(),['game.ts']);
   if(process.env.COVERAGE_OUTPUT) fs.writeFileSync(process.env.COVERAGE_OUTPUT, JSON.stringify(report.toJSON(),null,2)+'\n');
   console.log(JSON.stringify(report.getCoverageSummary().data));
